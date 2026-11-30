@@ -380,7 +380,10 @@ def main():
                         process_file(f, chdman_exe)
 
     print("\n[所有任务处理完成]")
-    os.system("pause")
+    try:
+        input("按回车键退出...")
+    except EOFError:
+        pass
 
 
 if __name__ == "__main__":
