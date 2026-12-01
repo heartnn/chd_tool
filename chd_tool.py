@@ -10,6 +10,7 @@ from pathlib import Path
 os.system("chcp 65001 > nul")
 
 CD_SYNC_HEADER = b"\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"
+SUPPORTED_EXTS = {".chd", ".iso", ".cue", ".bin", ".img", ".gdi"}
 
 
 def get_chdman_path():
@@ -153,8 +154,11 @@ def identify_iso_format(iso_path, display_name):
 
 
 def identify_format(file_path, display_name):
-    """统一入口：识别 SS/DC/GDI/CUE/ISO 格式，无法明确时交由用户确认"""
+    """统一入口：识别 SS/DC/CDI/GDI/CUE/ISO 格式，无法明确时交由用户确认"""
     ext = file_path.suffix.lower()
+    if ext == ".cdi":
+        print(f"--- 跳过: chdman 不支持 .cdi: {p.name}")
+        return "cd"
     if ext == ".gdi":
         print(f">>> 识别为 Dreamcast (.gdi) 镜像描述，按 CD 模式处理: {display_name}")
         return "cd"
@@ -198,7 +202,7 @@ def detect_chd_is_dvd(chdman_exe, chd_filename):
 
 
 def prepare_linked_text_file(file_path, temp_input, temp_stem, pattern):
-    """处理 CUE / GDI 内部引用的轨道文件，临时映射为英文名并重写临时清单"""
+    """处理 CUE / GDI 内部引用的轨道文件（兼容带引号与无引号写法），临时映射为英文名并重写临时清单"""
     content = read_text_file(file_path)
     if not content:
         os.rename(file_path, temp_input)
@@ -223,7 +227,6 @@ def prepare_linked_text_file(file_path, temp_input, temp_stem, pattern):
             t_ref_name = seen_targets[raw_ref]
 
         start, end = match.span(1)
-        # 保留原匹配串中除目标文件名外的其余部分，仅替换文件名
         full_matched = content[match.start():match.end()]
         rel_start = start - match.start()
         rel_end = end - match.start()
@@ -234,6 +237,30 @@ def prepare_linked_text_file(file_path, temp_input, temp_stem, pattern):
         f.write(new_content)
 
     return linked_files, content
+
+
+def prepare_multitrack_bin(bin_name, temp_input, temp_stem):
+    """
+    当单拖 .bin 且同目录存在同前缀多轨文件（如 xxx (Track 01).bin、xxx (Track 02).bin）时，
+    一并将同组 .bin 临时映射为英文名，避免特殊字符/中文影响读取。
+    """
+    os.rename(bin_name, temp_input)
+    linked_files = []
+
+    base_prefix = re.sub(r"[\s_\-\(]*(?:track|t)[\s_\-\(]*\d+[\s\)\.]*$", "", Path(bin_name).stem, flags=re.IGNORECASE).strip()
+    if len(base_prefix) >= 2:
+        for entry in os.listdir("."):
+            if entry == temp_input or entry == bin_name:
+                continue
+            ep = Path(entry)
+            if ep.is_file() and ep.suffix.lower() == ".bin":
+                if ep.stem.lower().startswith(base_prefix.lower()):
+                    idx = len(linked_files)
+                    t_name = f"{temp_stem}_ext_{idx}{ep.suffix}"
+                    os.rename(entry, t_name)
+                    linked_files.append((entry, t_name))
+
+    return linked_files
 
 
 def process_file(file_path, chdman_exe):
@@ -256,13 +283,49 @@ def process_file(file_path, chdman_exe):
     try:
         # --- 步骤 1: 准备输入文件 ---
         if ext == ".cue":
-            linked_files, original_text_content = prepare_linked_text_file(
-                p.name, temp_input, temp_stem, re.compile(r'FILE\s+"([^"]+)"', re.IGNORECASE)
+            # 兼容 FILE "name.bin" BINARY 与 FILE name.bin BINARY 两种写法
+            cue_file_pattern = re.compile(
+                r'FILE\s+(?:"([^"]+)"|(\S+?))(?=\s+(?:BINARY|MOTOROLA|AIFF|WAVE|MP3)\b|\r|\n|$)',
+                re.IGNORECASE,
             )
+            content = read_text_file(p.name)
+            if not content:
+                os.rename(p.name, temp_input)
+            else:
+                new_content = content
+                seen_targets = {}
+                for match in cue_file_pattern.finditer(content):
+                    raw_ref = (match.group(1) or match.group(2) or "").strip()
+                    if not raw_ref or not os.path.exists(raw_ref):
+                        continue
+                    if raw_ref not in seen_targets:
+                        idx = len(seen_targets)
+                        ref_ext = Path(raw_ref).suffix
+                        t_ref_name = f"{temp_stem}_{idx}{ref_ext}"
+                        os.rename(raw_ref, t_ref_name)
+                        linked_files.append((raw_ref, t_ref_name))
+                        seen_targets[raw_ref] = t_ref_name
+                    else:
+                        t_ref_name = seen_targets[raw_ref]
+
+                    full_matched = match.group(0)
+                    # 保留双引号（若原路径带引号）
+                    if match.group(1) is not None:
+                        replaced_segment = re.sub(r'"[^"]+"', f'"{t_ref_name}"', full_matched, count=1)
+                    else:
+                        replaced_segment = re.sub(r'\S+$', t_ref_name, full_matched, count=1)
+                    new_content = new_content.replace(full_matched, replaced_segment, 1)
+
+                with open(temp_input, "w", encoding="utf-8") as f:
+                    f.write(new_content)
+                original_text_content = content
+
         elif ext == ".gdi":
             linked_files, original_text_content = prepare_linked_text_file(
                 p.name, temp_input, temp_stem, re.compile(r'^\s*\d+\s+\d+\s+\S+\s+\d+\s+"?([^"\r\n]+)"?', re.MULTILINE)
             )
+        elif ext == ".bin":
+            linked_files = prepare_multitrack_bin(p.name, temp_input, temp_stem)
         else:
             os.rename(p.name, temp_input)
 
@@ -319,7 +382,7 @@ def process_file(file_path, chdman_exe):
                         os.rename(temp_extract_cue, real_out_cue)
 
         # === 逻辑 B: 压缩 (镜像 转为 CHD) ===
-        elif ext in [".iso", ".cue", ".bin", ".img", ".gdi"]:
+        elif ext in SUPPORTED_EXTS - {".chd"}:
             real_out = p.stem + ".chd"
             if not Path(real_out).exists():
                 fmt = identify_format(Path(temp_input), p.name)
@@ -357,17 +420,19 @@ def main():
     chdman_exe = get_chdman_path()
     if not chdman_exe or not os.path.exists(chdman_exe):
         print(f"致命错误: 无法定位 chdman.exe\n程序路径: {sys.executable}")
-        os.system("pause")
+        try:
+            input("按回车键退出...")
+        except EOFError:
+            pass
         return
 
     args = get_unicode_args()
 
     if not args:
         print("未检测到拖放文件，开始递归扫描当前目录...")
-        exts = {".chd", ".iso", ".cue", ".bin", ".img", ".gdi"}
         for root, _, files in os.walk("."):
             for f in files:
-                if Path(f).suffix.lower() in exts:
+                if Path(f).suffix.lower() in SUPPORTED_EXTS:
                     process_file(Path(root) / f, chdman_exe)
     else:
         for arg in args:
@@ -376,7 +441,7 @@ def main():
                 process_file(p, chdman_exe)
             elif p.is_dir():
                 for f in p.rglob("*"):
-                    if f.suffix.lower() in {".chd", ".iso", ".cue", ".bin", ".img", ".gdi"}:
+                    if f.suffix.lower() in SUPPORTED_EXTS:
                         process_file(f, chdman_exe)
 
     print("\n[所有任务处理完成]")
