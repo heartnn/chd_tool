@@ -6,8 +6,13 @@ import uuid
 import re
 from pathlib import Path
 
-# 强制控制台输出为 UTF-8，确保中文显示不乱码
-os.system("chcp 65001 > nul")
+# 通过 Win32 API 设置控制台 UTF-8，避免调用外部 chcp 子进程
+if os.name == "nt":
+    try:
+        ctypes.windll.kernel32.SetConsoleCP(65001)
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+    except Exception:
+        pass
 
 CD_SYNC_HEADER = b"\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"
 SUPPORTED_EXTS = {".chd", ".iso", ".cue", ".bin", ".img", ".gdi"}
@@ -157,7 +162,7 @@ def identify_format(file_path, display_name):
     """统一入口：识别 SS/DC/CDI/GDI/CUE/ISO 格式，无法明确时交由用户确认"""
     ext = file_path.suffix.lower()
     if ext == ".cdi":
-        print(f"--- 跳过: chdman 不支持 .cdi: {p.name}")
+        print(f"--- 跳过: chdman 不支持 .cdi: {display_name}")
         return "cd"
     if ext == ".gdi":
         print(f">>> 识别为 Dreamcast (.gdi) 镜像描述，按 CD 模式处理: {display_name}")
